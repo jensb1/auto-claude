@@ -10,7 +10,9 @@ A TypeScript application that runs Claude in a virtual terminal and logs all out
 - Strips ANSI color codes from logged output
 - Full interactive terminal support (stdin/stdout passthrough)
 - Automatic terminal resize handling
-- **Auto-steering**: Automatically detects and responds to Claude's choice prompts
+- **Auto-steering**: Stream-based idle detection automatically responds to prompts
+  - Choice prompts (❯): Navigates with arrow keys and selects option
+  - Waiting prompts (>): Types "continue" to keep Claude working
 
 ## Installation
 

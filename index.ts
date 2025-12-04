@@ -18,6 +18,8 @@ class ClaudeTerminalLogger {
   private choiceDetector: ChoiceDetectorConfig;
   private lastDetectedChoice: string = '';
   private autoResponseDelay: number = 500; // ms to wait before auto-responding
+  private idleTimeout: NodeJS.Timeout | null = null;
+  private idleThreshold: number = 2000; // 2 seconds of no data = idle
 
   constructor(
     logFilePath: string = 'session.txt',
@@ -57,6 +59,9 @@ class ClaudeTerminalLogger {
 
       // Write to the headless terminal emulator to track screen state
       this.terminal.write(data);
+
+      // Reset idle timer - data is flowing, Claude is active
+      this.resetIdleTimer();
     });
 
     this.ptyProcess.onExit(({ exitCode, signal }) => {
@@ -195,60 +200,141 @@ class ClaudeTerminalLogger {
     return null;
   }
 
-  private handleChoiceDetection(content: string): void {
+  private resetIdleTimer(): void {
+    // Clear existing timer
+    if (this.idleTimeout) {
+      clearTimeout(this.idleTimeout);
+    }
+
+    // Set new timer - if no data for idleThreshold ms, Claude is idle
+    this.idleTimeout = setTimeout(() => {
+      this.onIdle();
+    }, this.idleThreshold);
+  }
+
+  private onIdle(): void {
+    // Called when PTY stream has been idle for idleThreshold ms
     if (!this.choiceDetector.enabled) {
       return;
     }
 
+    console.error('\n[AUTO-STEER] Stream idle detected, checking screen state...');
+
+    const content = this.getScreenContent();
     const detection = this.detectChoices(content);
 
     if (detection && detection.detected) {
-      // Create a unique identifier for this choice prompt
-      const choiceId = detection.question + detection.choices.join('|');
+      // Choice prompt detected
+      this.handleChoicePrompt(detection, content);
+    } else if (this.detectWaitingPrompt(content)) {
+      // Waiting for input
+      this.handleWaitingPrompt();
+    }
+  }
 
-      // Only respond if this is a new choice (avoid repeated responses)
-      if (choiceId !== this.lastDetectedChoice) {
-        this.lastDetectedChoice = choiceId;
+  private detectWaitingPrompt(content: string): boolean {
+    // Detect if Claude is waiting at the input prompt (> at the end)
+    const lines = content.split('\n');
+    if (lines.length === 0) return false;
 
-        // Determine which choice to make
-        let selectedChoice = this.choiceDetector.defaultChoice;
+    // Check last 10 lines for the prompt (increased range to handle footer text)
+    for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i--) {
+      const line = lines[i].trim();
+      if (line === '>' || line.match(/^>\s*$/)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
-        if (this.choiceDetector.decisionCallback) {
-          selectedChoice = this.choiceDetector.decisionCallback(detection.choices, content);
+  private handleWaitingPrompt(): void {
+    const promptId = 'waiting_for_input';
+    if (promptId !== this.lastDetectedChoice) {
+      this.lastDetectedChoice = promptId;
+      console.error('[AUTO-STEER] Detected waiting prompt, sending "continue"');
+
+      setTimeout(() => {
+        // Try sending characters individually with a delay
+        const text = 'continue';
+        for (let i = 0; i < text.length; i++) {
+          setTimeout(() => {
+            this.ptyProcess.write(text[i]);
+          }, i * 10);
         }
 
-        // Ensure choice is within valid range
-        selectedChoice = Math.max(1, Math.min(selectedChoice, detection.choices.length));
-
-        // Send the choice after a short delay to ensure prompt is ready
+        // Then send Enter after all characters
         setTimeout(() => {
-          // Claude uses an interactive menu where option 1 is pre-selected (❯)
-          // We need to navigate to the correct option using arrow keys, then press Enter
-          const arrowDowns = selectedChoice - 1;
+          this.ptyProcess.write('\r');
+          console.error('[AUTO-STEER] Sent "continue" + \\r\n');
+        }, text.length * 10 + 50);
 
-          // Send down arrows with slight delays to navigate
-          let delay = 0;
-          for (let i = 0; i < arrowDowns; i++) {
-            setTimeout(() => {
-              this.ptyProcess.write('\x1b[B'); // ANSI escape code for down arrow
-            }, delay);
-            delay += 50; // 50ms between arrow presses
+        // Clear after 5 seconds
+        setTimeout(() => {
+          if (this.lastDetectedChoice === promptId) {
+            this.lastDetectedChoice = '';
           }
+        }, 5000);
+      }, this.autoResponseDelay);
+    }
+  }
 
-          // Send Enter to confirm selection (after all arrows)
-          setTimeout(() => {
-            this.ptyProcess.write('\r');
-          }, delay + 50);
-        }, this.autoResponseDelay);
+  private handleChoicePrompt(detection: { detected: boolean; choices: string[]; question: string }, content: string): void {
+    const choiceId = detection.question + detection.choices.join('|');
+
+    // Only respond if this is a new choice (avoid repeated responses)
+    if (choiceId !== this.lastDetectedChoice) {
+      console.error(`\n[AUTO-STEER] Detected: ${detection.question}`);
+      console.error(`[AUTO-STEER] Choices: ${detection.choices.length}`);
+
+      // Determine which choice to make
+      let selectedChoice = this.choiceDetector.defaultChoice;
+
+      if (this.choiceDetector.decisionCallback) {
+        selectedChoice = this.choiceDetector.decisionCallback(detection.choices, content);
       }
+
+      // Ensure choice is within valid range
+      selectedChoice = Math.max(1, Math.min(selectedChoice, detection.choices.length));
+
+      console.error(`[AUTO-STEER] Selecting: ${selectedChoice}`);
+
+      // Send the choice after a short delay
+      setTimeout(() => {
+        const arrowDowns = selectedChoice - 1;
+        console.error(`[AUTO-STEER] Sending ${arrowDowns} arrows + Enter`);
+
+        // Send down arrows with slight delays to navigate
+        let delay = 0;
+        for (let i = 0; i < arrowDowns; i++) {
+          setTimeout(() => {
+            this.ptyProcess.write('\x1b[B');
+          }, delay);
+          delay += 50;
+        }
+
+        // Send Enter to confirm selection
+        setTimeout(() => {
+          this.ptyProcess.write('\r');
+          console.error(`[AUTO-STEER] Enter sent\n`);
+
+          // Mark as handled
+          this.lastDetectedChoice = choiceId;
+
+          // Clear after 5 seconds
+          setTimeout(() => {
+            if (this.lastDetectedChoice === choiceId) {
+              this.lastDetectedChoice = '';
+            }
+          }, 5000);
+        }, delay + 50);
+      }, this.autoResponseDelay);
+    } else {
+      console.error(`[AUTO-STEER] Skipping duplicate`);
     }
   }
 
   private writeLog(): void {
     const content = this.getScreenContent();
-
-    // Check for choice prompts and handle them
-    this.handleChoiceDetection(content);
 
     // Only write if content has changed since last log
     if (content !== this.lastLoggedContent) {
@@ -260,6 +346,9 @@ class ClaudeTerminalLogger {
 
   private cleanup(): void {
     this.stopLogging();
+    if (this.idleTimeout) {
+      clearTimeout(this.idleTimeout);
+    }
     if (this.ptyProcess) {
       this.ptyProcess.kill();
     }
@@ -275,7 +364,7 @@ class ClaudeTerminalLogger {
 // Start the logger
 console.log('Starting Claude in virtual terminal...');
 console.log('Output will be logged to session.txt every second');
-console.log('Auto-steering is ENABLED - will automatically select choices\n');
+console.log('Auto-steering is ENABLED - will automatically respond to prompts\n');
 
 // Example 1: Simple auto-steer with default choice (always select option 1)
 new ClaudeTerminalLogger('session.txt', {
