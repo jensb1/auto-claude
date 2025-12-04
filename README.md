@@ -35,14 +35,27 @@ This will:
 
 ## How It Works
 
-The application uses:
+### Terminal Emulation
 - `node-pty`: Creates a pseudo-terminal to spawn Claude with proper terminal emulation
 - `@xterm/headless`: Maintains terminal screen state, handling cursor movements and animations
 - Screen buffer extraction: Reads the actual rendered terminal content (no duplicates from cursor movements)
-- Choice detection: Polls the screen buffer every second to detect numbered choice prompts
-- Auto-response: Automatically sends the selected choice when detected
 
 The headless terminal emulator processes all ANSI escape sequences (cursor movements, clears, etc.) and maintains the actual screen state, ensuring the log file captures clean text without control sequences or duplicate lines.
+
+### Auto-Steering (Stream-Based Idle Detection)
+
+The auto-steering system monitors the PTY data stream in real-time:
+
+1. **Activity Monitoring**: Every time data arrives from Claude, an idle timer is reset
+2. **Idle Detection**: When no data arrives for 2 seconds, the system knows Claude is waiting for input
+3. **Prompt Classification**: Checks the terminal screen state to determine prompt type:
+   - **Choice prompts** (with ❯ indicator): Interactive menu selections
+   - **Waiting prompts** (> prompt): Text input for continuing work
+4. **Automated Response**:
+   - **Choice prompts**: Sends arrow keys (↓) to navigate + Enter to select
+   - **Waiting prompts**: Types "continue" character-by-character (simulating real typing) + Enter
+
+**Key Implementation Detail**: Characters are sent individually with 10ms delays between them to simulate human typing, which is required for proper input processing in raw terminal mode.
 
 ## Output
 
@@ -89,15 +102,24 @@ new ClaudeTerminalLogger('session.txt', {
 });
 ```
 
-The auto-steering system detects prompts like:
+### Prompt Types Detected
+
+**Choice Prompts** (Interactive Menu):
 ```
 Do you want to create example.txt?
-1. Yes
-2. Yes, allow all edits during this session (shift+tab)
-3. No, and tell Claude what to do differently (esc)
+❯ 1. Yes
+  2. Yes, allow all edits during this session (shift+tab)
+  3. No, and tell Claude what to do differently (esc)
 ```
+Response: Sends arrow keys to navigate + Enter to confirm
 
-When detected, it will automatically select and send the configured choice.
+**Waiting Prompts** (Continue):
+```
+────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────
+```
+Response: Types "continue" + Enter to keep Claude working
 
 ## Development
 
