@@ -3,3 +3,4 @@ dist/
 session.txt
 *.log
 .DS_Store
+lisp/
